@@ -45,7 +45,7 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Soenneker.Dtos.RequestDataOptions" Version="11.0.265" />
-        <PackageReference Include="Soenneker.Extensions.String" Version="11.0.835" />
+        <PackageReference Include="Soenneker.Dtos.RequestDataOptions" Version="11.0.266" />
+        <PackageReference Include="Soenneker.Extensions.String" Version="11.0.836" />
     </ItemGroup>
 </Project>
