@@ -291,11 +291,10 @@ public static class IQueryablesExtension
     [RequiresUnreferencedCode("Runtime field paths require properties on every path segment. Use typed predicates when trimming.")]
     private static MemberExpression BuildMemberAccess<T>(ParameterExpression root, string path)
     {
-        ValidateFieldPath(path);
-
         var cacheKey = (typeof(T), path);
         if (!_propertyChainCache.TryGetValue(cacheKey, out PropertyInfo[]? chain))
         {
+            ValidateFieldPath(path);
             chain = ResolvePropertyChain(cacheKey.Item1, cacheKey.Item2);
             if (_propertyChainCache.Count < _propertyChainCacheCapacity)
                 chain = _propertyChainCache.GetOrAdd(cacheKey, chain);
@@ -312,36 +311,25 @@ public static class IQueryablesExtension
     [RequiresUnreferencedCode("Runtime field paths require properties on every path segment. Use typed predicates when trimming.")]
     private static PropertyInfo[] ResolvePropertyChain(Type current, string remaining)
     {
-        // Avoid LINQ; small list size expected
-        var props = new List<PropertyInfo>(4);
-
-        while (true)
+        ReadOnlySpan<char> path = remaining;
+        var result = new PropertyInfo[path.Count('.') + 1];
+        int index = 0;
+        foreach (Range range in path.Split('.'))
         {
-            (string seg, string? tail) = SplitFirst(remaining);
+            ReadOnlySpan<char> segment = path[range];
+            PropertyInfo match = FindSegmentProperty(current, segment)
+                                 ?? throw new ArgumentException($"Field \"{segment}\" does not exist on type {current.Name}");
 
-            PropertyInfo match = FindSegmentProperty(current, seg)
-                                 ?? throw new ArgumentException($"Field \"{seg}\" does not exist on type {current.Name}");
-
-            props.Add(match);
+            result[index++] = match;
             current = match.PropertyType;
-
-            if (tail is null)
-                break;
-
-            remaining = tail;
         }
-
-        int count = props.Count;
-        var result = new PropertyInfo[count];
-        for (int i = 0; i < count; i++)
-            result[i] = props[i];
 
         return result;
     }
 
     /// <summary> Resolve ONE path segment on <paramref name="type"/> using the cached property map. </summary>
     [RequiresUnreferencedCode("Runtime field paths require properties on every path segment. Use typed predicates when trimming.")]
-    private static PropertyInfo? FindSegmentProperty(Type type, string seg)
+    private static PropertyInfo? FindSegmentProperty(Type type, ReadOnlySpan<char> seg)
     {
         Dictionary<string, PropertyInfo> map = _propertyMapCache.GetOrAdd(type, static t =>
         {
@@ -360,15 +348,8 @@ public static class IQueryablesExtension
             return dict;
         });
 
-        map.TryGetValue(seg, out PropertyInfo? pi);
+        map.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(seg, out PropertyInfo? pi);
         return pi;
-    }
-
-    /// <summary> Splits once on '.', returns (head, tailOrNull). </summary>
-    private static (string head, string? tail) SplitFirst(string dotted)
-    {
-        int idx = dotted.IndexOf('.');
-        return idx < 0 ? (dotted, null) : (dotted[..idx], dotted[(idx + 1)..]);
     }
 
     /// <summary> Fast validation for [A-Za-z0-9_.]+ (no regex). Throws on invalid. </summary>

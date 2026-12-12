@@ -9,6 +9,17 @@ namespace Soenneker.Extensions.IQueryables.Tests;
 public sealed class IQueryablesExtensionTests : UnitTest
 {
     [Test]
+    public async System.Threading.Tasks.Task NestedFieldLookupUsesCaseInsensitiveSegmentsOnColdAndCachedPaths()
+    {
+        var values = new[] { new Item { Name = "abc" }, new Item { Name = "a" } }.AsQueryable();
+        for (int i = 0; i < 2; i++)
+        {
+            Item result = values.WhereDynamicEquals("name.LENGTH", 3).Single();
+            await Assert.That(result.Name).IsEqualTo("abc");
+        }
+    }
+
+    [Test]
     public async System.Threading.Tasks.ValueTask Search_skips_null_string_values(CancellationToken cancellationToken)
     {
         var values = new List<Item>
