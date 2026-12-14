@@ -13,6 +13,7 @@ using System.Globalization;
 using System.Linq;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Threading;
 using System.Text.Json.Serialization;
 
 namespace Soenneker.Extensions.IQueryables;
@@ -26,6 +27,9 @@ public static class IQueryablesExtension
 {
     private const int _propertyChainCacheCapacity = 1024;
     /// <summary> (root-type, full path) → property chain </summary>
+    private static int _chainCount;
+    private static int _orderingCount;
+    private static readonly ConcurrentDictionary<(Type, string, MethodInfo), (MethodInfo Method, UnaryExpression Selector)> _orderings = new();
     private static readonly ConcurrentDictionary<(Type, string), PropertyInfo[]> _propertyChainCache = new();
 
     /// <summary> Type → (segment → PropertyInfo), case-insensitive, includes CLR names and [JsonPropertyName]. </summary>
@@ -104,15 +108,7 @@ public static class IQueryablesExtension
     [RequiresUnreferencedCode("Runtime field paths require properties on every path segment. Use typed predicates when trimming.")]
     [RequiresDynamicCode("Runtime sorting closes generic methods. Use typed QueryField registrations for Native AOT.")]
     public static IOrderedQueryable<T> OrderByDynamic<T>(this IQueryable<T> source, string field, bool descending)
-    {
-        ParameterExpression param = Expression.Parameter(typeof(T), "x");
-        MemberExpression member = BuildMemberAccess<T>(param, field);
-        LambdaExpression lambda = Expression.Lambda(member, param);
-
-        MethodInfo mi = (descending ? _miOrderByDesc : _miOrderBy).MakeGenericMethod(typeof(T), member.Type);
-        MethodCallExpression call = Expression.Call(mi, source.Expression, Expression.Quote(lambda));
-        return (IOrderedQueryable<T>)source.Provider.CreateQuery(call);
-    }
+        => ApplyOrdering(source, field, descending ? _miOrderByDesc : _miOrderBy);
 
     /// <summary>
     /// Adds a secondary ordering by a property selected at runtime.
@@ -126,13 +122,24 @@ public static class IQueryablesExtension
     [RequiresUnreferencedCode("Runtime field paths require properties on every path segment. Use typed predicates when trimming.")]
     [RequiresDynamicCode("Runtime sorting closes generic methods. Use typed QueryField registrations for Native AOT.")]
     public static IOrderedQueryable<T> ThenByDynamic<T>(this IOrderedQueryable<T> source, string field, bool descending)
-    {
-        ParameterExpression param = Expression.Parameter(typeof(T), "x");
-        MemberExpression member = BuildMemberAccess<T>(param, field);
-        LambdaExpression lambda = Expression.Lambda(member, param);
+        => ApplyOrdering(source, field, descending ? _miThenByDesc : _miThenBy);
 
-        MethodInfo mi = (descending ? _miThenByDesc : _miThenBy).MakeGenericMethod(typeof(T), member.Type);
-        MethodCallExpression call = Expression.Call(mi, source.Expression, Expression.Quote(lambda));
+    [RequiresUnreferencedCode("Runtime field paths require properties on every path segment.")]
+    [RequiresDynamicCode("Runtime sorting closes generic methods.")]
+    private static IOrderedQueryable<T> ApplyOrdering<T>(IQueryable<T> source, string field, MethodInfo definition)
+    {
+        // Cache only the immutable selector and closed method. The source and provider are per request.
+        var key = (typeof(T), field, definition);
+        if (!_orderings.TryGetValue(key, out var ordering))
+        {
+            ParameterExpression param = Expression.Parameter(typeof(T), "x");
+            MemberExpression member = BuildMemberAccess<T>(param, field);
+            ordering = (definition.MakeGenericMethod(typeof(T), member.Type), Expression.Quote(Expression.Lambda(member, param)));
+            if (Volatile.Read(ref _orderingCount) < _propertyChainCacheCapacity && _orderings.TryAdd(key, ordering))
+                Interlocked.Increment(ref _orderingCount);
+        }
+
+        MethodCallExpression call = Expression.Call(ordering.Method, source.Expression, ordering.Selector);
         return (IOrderedQueryable<T>)source.Provider.CreateQuery(call);
     }
 
@@ -296,8 +303,8 @@ public static class IQueryablesExtension
         {
             ValidateFieldPath(path);
             chain = ResolvePropertyChain(cacheKey.Item1, cacheKey.Item2);
-            if (_propertyChainCache.Count < _propertyChainCacheCapacity)
-                chain = _propertyChainCache.GetOrAdd(cacheKey, chain);
+            if (Volatile.Read(ref _chainCount) < _propertyChainCacheCapacity && _propertyChainCache.TryAdd(cacheKey, chain))
+                Interlocked.Increment(ref _chainCount);
         }
 
         Expression expr = root;
@@ -334,9 +341,10 @@ public static class IQueryablesExtension
         Dictionary<string, PropertyInfo> map = _propertyMapCache.GetOrAdd(type, static t =>
         {
             // Build once per type. Include both CLR names and [JsonPropertyName].
-            var dict = new Dictionary<string, PropertyInfo>(StringComparer.OrdinalIgnoreCase);
+            PropertyInfo[] properties = t.GetProperties(BindingFlags.Instance | BindingFlags.Public);
+            var dict = new Dictionary<string, PropertyInfo>(properties.Length, StringComparer.OrdinalIgnoreCase);
 
-            foreach (PropertyInfo p in t.GetProperties(BindingFlags.Instance | BindingFlags.Public))
+            foreach (PropertyInfo p in properties)
             {
                 dict[p.Name] = p;
 
