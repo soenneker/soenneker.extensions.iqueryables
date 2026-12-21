@@ -30,11 +30,10 @@ public static class IQueryablesExtension
         SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.");
 
     private const int _propertyChainCacheCapacity = 1024;
-    /// <summary> (root-type, full path) → property chain </summary>
     private static int _chainCount;
     private static int _orderingCount;
     private static readonly ConcurrentDictionary<(Type, string, MethodInfo), (MethodInfo Method, UnaryExpression Selector)> _orderings = new();
-    private static readonly ConcurrentDictionary<(Type, string), PropertyInfo[]> _propertyChainCache = new();
+    private static readonly ConcurrentDictionary<(Type, string), (MemberExpression Member, BinaryExpression? HasValue)> _memberCache = new();
 
     /// <summary> Type → (segment → PropertyInfo), case-insensitive, includes CLR names and [JsonPropertyName]. </summary>
     private static readonly ConcurrentDictionary<Type, Dictionary<string, PropertyInfo>> _propertyMapCache = new();
@@ -59,8 +58,8 @@ public static class IQueryablesExtension
     [RequiresUnreferencedCode("Runtime field paths require properties on every path segment. Use typed predicates when trimming.")]
     public static IQueryable<T> WhereDynamicEquals<T>(this IQueryable<T> source, string field, object? value)
     {
-        ParameterExpression param = Expression.Parameter(typeof(T), "x");
-        Expression body = BuildEqualsBody<T>(param, field, value);
+        ParameterExpression param = QueryParameter<T>.Instance;
+        Expression body = BuildEqualsBody<T>(field, value);
         return source.Where(Expression.Lambda<Func<T, bool>>(body, param));
     }
 
@@ -75,8 +74,8 @@ public static class IQueryablesExtension
     [RequiresUnreferencedCode("Runtime field paths require properties on every path segment. Use typed predicates when trimming.")]
     public static IQueryable<T> WhereDynamicRange<T>(this IQueryable<T> source, RangeFilter range)
     {
-        ParameterExpression param = Expression.Parameter(typeof(T), "x");
-        Expression? body = BuildRangeBody<T>(param, range);
+        ParameterExpression param = QueryParameter<T>.Instance;
+        Expression? body = BuildRangeBody<T>(range);
         return body is null ? source : source.Where(Expression.Lambda<Func<T, bool>>(body, param));
     }
 
@@ -95,8 +94,8 @@ public static class IQueryablesExtension
         if (search.IsNullOrWhiteSpace() || fields.Count == 0)
             return source;
 
-        ParameterExpression param = Expression.Parameter(typeof(T), "x");
-        Expression? body = BuildSearchBody<T>(param, search, fields);
+        ParameterExpression param = QueryParameter<T>.Instance;
+        Expression? body = BuildSearchBody<T>(search, fields);
         return body is null ? source : source.Where(Expression.Lambda<Func<T, bool>>(body, param));
     }
 
@@ -136,8 +135,8 @@ public static class IQueryablesExtension
         var key = (typeof(T), field, definition);
         if (!_orderings.TryGetValue(key, out var ordering))
         {
-            ParameterExpression param = Expression.Parameter(typeof(T), "x");
-            MemberExpression member = BuildMemberAccess<T>(param, field);
+            ParameterExpression param = QueryParameter<T>.Instance;
+            MemberExpression member = GetMember<T>(field).Member;
             ordering = (definition.MakeGenericMethod(typeof(T), member.Type), Expression.Quote(Expression.Lambda(member, param)));
             if (Volatile.Read(ref _orderingCount) < _propertyChainCacheCapacity && _orderings.TryAdd(key, ordering))
                 Interlocked.Increment(ref _orderingCount);
@@ -156,7 +155,7 @@ public static class IQueryablesExtension
     {
         // BIG WIN: build a single predicate and apply one Where() instead of N Where() calls.
         Expression? combined = null;
-        ParameterExpression param = Expression.Parameter(typeof(T), "x");
+        ParameterExpression param = QueryParameter<T>.Instance;
 
         if (opts.Filters is { Count: > 0 })
         {
@@ -165,7 +164,7 @@ public static class IQueryablesExtension
                 if (f.Field.IsNullOrWhiteSpace())
                     continue;
 
-                Expression eq = BuildEqualsBody<T>(param, f.Field, f.Value);
+                Expression eq = BuildEqualsBody<T>(f.Field, f.Value);
                 combined = combined is null ? eq : Expression.AndAlso(combined, eq);
             }
         }
@@ -177,7 +176,7 @@ public static class IQueryablesExtension
                 if (r.Field.IsNullOrWhiteSpace())
                     continue;
 
-                Expression? range = BuildRangeBody<T>(param, r);
+                Expression? range = BuildRangeBody<T>(r);
                 if (range is null)
                     continue;
 
@@ -187,7 +186,7 @@ public static class IQueryablesExtension
 
         if (opts.Search.HasContent() && opts.SearchFields is { Count: > 0 })
         {
-            Expression? search = BuildSearchBody<T>(param, opts.Search, opts.SearchFields);
+            Expression? search = BuildSearchBody<T>(opts.Search, opts.SearchFields);
             if (search is not null)
                 combined = combined is null ? search : Expression.AndAlso(combined, search);
         }
@@ -214,9 +213,9 @@ public static class IQueryablesExtension
     }
 
     [RequiresUnreferencedCode("Runtime field paths require properties on every path segment. Use typed predicates when trimming.")]
-    private static Expression BuildEqualsBody<T>(ParameterExpression param, string field, object? value)
+    private static Expression BuildEqualsBody<T>(string field, object? value)
     {
-        MemberExpression member = BuildMemberAccess<T>(param, field);
+        MemberExpression member = GetMember<T>(field).Member;
 
         Expression rhs;
         if (value is null)
@@ -241,9 +240,10 @@ public static class IQueryablesExtension
     }
 
     [RequiresUnreferencedCode("Runtime field paths require properties on every path segment. Use typed predicates when trimming.")]
-    private static Expression? BuildRangeBody<T>(ParameterExpression param, RangeFilter range)
+    private static Expression? BuildRangeBody<T>(RangeFilter range)
     {
-        MemberExpression member = BuildMemberAccess<T>(param, range.Field);
+        MemberExpression member = GetMember<T>(range.Field).Member;
+        Type targetNonNull = GetNonNullableType(member.Type);
         Expression? body = null;
 
         Add(range.GreaterThan, Expression.GreaterThan);
@@ -257,7 +257,6 @@ public static class IQueryablesExtension
         {
             if (v is null) return;
 
-            Type targetNonNull = GetNonNullableType(member.Type);
             object? coerced = ChangeTypeIfNeeded(v, targetNonNull);
 
             ConstantExpression constant = Expression.Constant(coerced, targetNonNull);
@@ -269,11 +268,8 @@ public static class IQueryablesExtension
     }
 
     [RequiresUnreferencedCode("Runtime field paths require properties on every path segment. Use typed predicates when trimming.")]
-    private static Expression? BuildSearchBody<T>(ParameterExpression param, string search, List<string> fields)
+    private static Expression? BuildSearchBody<T>(string search, List<string> fields)
     {
-        if (search.IsNullOrWhiteSpace() || fields.Count == 0)
-            return null;
-
         // Reuse constant (avoid allocating ConstantExpression per field)
         ConstantExpression searchConst = Expression.Constant(search);
 
@@ -285,11 +281,10 @@ public static class IQueryablesExtension
             if (field.IsNullOrWhiteSpace())
                 continue;
 
-            MemberExpression member = BuildMemberAccess<T>(param, field);
-            if (member.Type != typeof(string))
+            (MemberExpression member, BinaryExpression? hasValue) = GetMember<T>(field);
+            if (hasValue is null)
                 continue;
 
-            BinaryExpression hasValue = Expression.NotEqual(member, Expression.Constant(null, typeof(string)));
             MethodCallExpression contains = Expression.Call(member, _stringContains, searchConst);
             BinaryExpression candidate = Expression.AndAlso(hasValue, contains);
             body = body is null ? candidate : Expression.OrElse(body, candidate);
@@ -300,45 +295,34 @@ public static class IQueryablesExtension
 
     /// <summary> Resolve property chain for path like "A.B.C". Uses per-type property map cache. </summary>
     [RequiresUnreferencedCode("Runtime field paths require properties on every path segment. Use typed predicates when trimming.")]
-    private static MemberExpression BuildMemberAccess<T>(ParameterExpression root, string path)
+    private static (MemberExpression Member, BinaryExpression? HasValue) GetMember<T>(string path)
     {
-        var cacheKey = (typeof(T), path);
-        if (!_propertyChainCache.TryGetValue(cacheKey, out PropertyInfo[]? chain))
+        var key = (typeof(T), path);
+        if (_memberCache.TryGetValue(key, out var cached))
+            return cached;
+
+        ValidateFieldPath(path);
+        Expression current = QueryParameter<T>.Instance;
+        foreach (Range range in path.AsSpan().Split('.'))
         {
-            ValidateFieldPath(path);
-            chain = ResolvePropertyChain(cacheKey.Item1, cacheKey.Item2);
-            if (Volatile.Read(ref _chainCount) < _propertyChainCacheCapacity && _propertyChainCache.TryAdd(cacheKey, chain))
-                Interlocked.Increment(ref _chainCount);
+            ReadOnlySpan<char> segment = path.AsSpan(range);
+            PropertyInfo property = FindSegmentProperty(current.Type, segment)
+                ?? throw new ArgumentException($"Field \"{segment}\" does not exist on type {current.Type.Name}");
+            current = Expression.Property(current, property);
         }
 
-        Expression expr = root;
+        var member = (MemberExpression)current;
+        BinaryExpression? hasValue = member.Type == typeof(string)
+            ? Expression.NotEqual(member, Expression.Constant(null, typeof(string)))
+            : null;
 
-        for (int i = 0; i < chain.Length; i++)
-            expr = Expression.Property(expr, chain[i]);
+        // Only cache immutable expressions. Values and search text belong to the current query.
+        if (Volatile.Read(ref _chainCount) < _propertyChainCacheCapacity && _memberCache.TryAdd(key, (member, hasValue)))
+            Interlocked.Increment(ref _chainCount);
 
-        return (MemberExpression)expr;
+        return (member, hasValue);
     }
 
-    [RequiresUnreferencedCode("Runtime field paths require properties on every path segment. Use typed predicates when trimming.")]
-    private static PropertyInfo[] ResolvePropertyChain(Type current, string remaining)
-    {
-        ReadOnlySpan<char> path = remaining;
-        var result = new PropertyInfo[path.Count('.') + 1];
-        int index = 0;
-        foreach (Range range in path.Split('.'))
-        {
-            ReadOnlySpan<char> segment = path[range];
-            PropertyInfo match = FindSegmentProperty(current, segment)
-                                 ?? throw new ArgumentException($"Field \"{segment}\" does not exist on type {current.Name}");
-
-            result[index++] = match;
-            current = match.PropertyType;
-        }
-
-        return result;
-    }
-
-    /// <summary> Resolve ONE path segment on <paramref name="type"/> using the cached property map. </summary>
     [RequiresUnreferencedCode("Runtime field paths require properties on every path segment. Use typed predicates when trimming.")]
     private static PropertyInfo? FindSegmentProperty(Type type, ReadOnlySpan<char> seg)
     {

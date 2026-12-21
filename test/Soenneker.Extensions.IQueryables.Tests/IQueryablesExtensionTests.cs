@@ -43,6 +43,22 @@ public sealed class IQueryablesExtensionTests : UnitTest
         await Assert.That(result.Count).IsEqualTo(0);
     }
 
+    [Test]
+    public void Cached_members_keep_concurrent_filters_independent()
+    {
+        var values = Enumerable.Range(0, 32).Select(i => new Item { Count = i, Name = $"item-{i}" }).AsQueryable();
+
+        System.Threading.Tasks.Parallel.For(0, 32, i =>
+        {
+            Item item = values.WhereDynamicEquals("Count", i)
+                              .WhereDynamicSearch($"item-{i}", ["Name"])
+                              .Single();
+
+            if (item.Count != i)
+                throw new System.InvalidOperationException("A cached filter used another request's value.");
+        });
+    }
+
     private sealed class Item
     {
         public string? Name { get; init; }
