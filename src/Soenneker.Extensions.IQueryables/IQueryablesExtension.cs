@@ -6,6 +6,7 @@ using Soenneker.Dtos.RequestDataOptions;
 using Soenneker.Enums.SortDirections;
 using Soenneker.Extensions.String;
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.Contracts;
@@ -25,6 +26,9 @@ namespace Soenneker.Extensions.IQueryables;
 /// </summary>
 public static class IQueryablesExtension
 {
+    private static readonly SearchValues<char> _fieldCharacters =
+        SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.");
+
     private const int _propertyChainCacheCapacity = 1024;
     /// <summary> (root-type, full path) → property chain </summary>
     private static int _chainCount;
@@ -363,21 +367,8 @@ public static class IQueryablesExtension
     /// <summary> Fast validation for [A-Za-z0-9_.]+ (no regex). Throws on invalid. </summary>
     private static void ValidateFieldPath(string fieldPath)
     {
-        if (fieldPath.IsNullOrWhiteSpace())
+        if (string.IsNullOrEmpty(fieldPath) || fieldPath.AsSpan().ContainsAnyExcept(_fieldCharacters))
             throw new ArgumentException($"Invalid field name: \"{fieldPath}\"");
-
-        for (int i = 0; i < fieldPath.Length; i++)
-        {
-            char c = fieldPath[i];
-            bool ok = (c is >= 'A' and <= 'Z')
-                      || (c is >= 'a' and <= 'z')
-                      || (c is >= '0' and <= '9')
-                      || c == '_'
-                      || c == '.';
-
-            if (!ok)
-                throw new ArgumentException($"Invalid field name: \"{fieldPath}\"");
-        }
     }
 
     private static Type GetNonNullableType(Type t) => Nullable.GetUnderlyingType(t) ?? t;
